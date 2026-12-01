@@ -343,25 +343,42 @@ const deleteBranchStockDemand = async (req, res) => {
 };
 
 const reviewStockDemand = async (req, res) => {
+    const db = getDB();
+    const { demandId } = req.params;
+    const { status, reviewedBy, reviewedByName, adminNote } = req.body;
+
+    if (!['Approved', 'Rejected'].includes(status)) {
+        return res.status(400).json({ success: false, message: 'Invalid review status.' });
+    }
+
+    if (!ObjectId.isValid(demandId)) {
+        return res.status(400).json({ success: false, message: 'Invalid demand ID.' });
+    }
+
+    const demandObjectId = new ObjectId(demandId);
+    let claimedDemand = null;
+
     try {
-        const db = getDB();
-        const { demandId } = req.params;
-        const { status, reviewedBy, reviewedByName, adminNote } = req.body;
+        claimedDemand = await db.collection('branch_stock_demands').findOneAndUpdate(
+            {
+                _id: demandObjectId,
+                status: { $regex: /^pending$/i }
+            },
+            {
+                $set: {
+                    status: 'Processing',
+                    updatedAt: new Date()
+                }
+            },
+            { returnDocument: 'before' }
+        );
 
-        if (!['Approved', 'Rejected'].includes(status)) {
-            return res.status(400).json({ success: false, message: 'Invalid review status.' });
-        }
-
-        if (!ObjectId.isValid(demandId)) {
-            return res.status(400).json({ success: false, message: 'Invalid demand ID.' });
-        }
-
-        const demand = await db.collection('branch_stock_demands').findOne({ _id: new ObjectId(demandId) });
+        const demand = claimedDemand?.value || claimedDemand;
         if (!demand) {
-            return res.status(404).json({ success: false, message: 'Stock demand record not found.' });
-        }
-
-        if (String(demand.status || '').toLowerCase() !== 'pending') {
+            const exists = await db.collection('branch_stock_demands').findOne({ _id: demandObjectId });
+            if (!exists) {
+                return res.status(404).json({ success: false, message: 'Stock demand record not found.' });
+            }
             return res.status(400).json({ success: false, message: 'This demand request has already been processed.' });
         }
 
@@ -379,30 +396,60 @@ const reviewStockDemand = async (req, res) => {
 
         if (status === 'Approved') {
             let totalItemsMoved = 0;
+            const appliedVariantMoves = [];
 
             for (const item of demand.requestedVariants) {
-                const variantDoc = await db.collection('product_variants').findOne({
-                    productId: demand.productId,
-                    variantSku: item.variantSku
-                });
+                const updatedVariant = await db.collection('product_variants').findOneAndUpdate(
+                    {
+                        productId: demand.productId,
+                        variantSku: item.variantSku,
+                        variantStock: { $gte: item.quantity }
+                    },
+                    [
+                        {
+                            $set: {
+                                variantStock: { $subtract: ['$variantStock', item.quantity] },
+                                isVariantDepleted: {
+                                    $eq: [{ $subtract: ['$variantStock', item.quantity] }, 0]
+                                },
+                                updatedAt: new Date()
+                            }
+                        }
+                    ],
+                    { returnDocument: 'after' }
+                );
 
-                if (!variantDoc || variantDoc.variantStock < item.quantity) {
+                if (!updatedVariant) {
+                    for (const moved of appliedVariantMoves) {
+                        await db.collection('product_variants').findOneAndUpdate(
+                            { productId: demand.productId, variantSku: moved.variantSku },
+                            [
+                                {
+                                    $set: {
+                                        variantStock: { $add: ['$variantStock', moved.quantity] },
+                                        isVariantDepleted: {
+                                            $eq: [{ $add: ['$variantStock', moved.quantity] }, 0]
+                                        },
+                                        updatedAt: new Date()
+                                    }
+                                }
+                            ]
+                        );
+                    }
+
+                    await db.collection('branch_stock_demands').updateOne(
+                        { _id: demandObjectId, status: 'Processing' },
+                        { $set: { status: demand.status || 'Pending', updatedAt: new Date() } }
+                    );
+
                     return res.status(400).json({
                         success: false,
                         message: `Insufficient remaining main stock for variant: ${item.variantSku}`
                     });
                 }
 
+                appliedVariantMoves.push({ variantSku: item.variantSku, quantity: item.quantity });
                 totalItemsMoved += item.quantity;
-                const newVariantStock = variantDoc.variantStock - item.quantity;
-
-                await db.collection('product_variants').updateOne(
-                    { productId: demand.productId, variantSku: item.variantSku },
-                    {
-                        $inc: { variantStock: -item.quantity },
-                        $set: { isVariantDepleted: newVariantStock === 0, updatedAt: new Date() }
-                    }
-                );
 
                 await db.collection('branch_inventories').updateOne(
                     { branchId: demand.branchId, productId: demand.productId, variantSku: item.variantSku },
@@ -412,6 +459,7 @@ const reviewStockDemand = async (req, res) => {
                             branchName: resolvedBranchName,
                             size: item.size,
                             color: item.color,
+                            isStockDepleted: false,
                             updatedAt: new Date()
                         }
                     },
@@ -419,18 +467,26 @@ const reviewStockDemand = async (req, res) => {
                 );
             }
 
-            const mainProductDoc = await db.collection('main_products').findOne({ _id: demand.productId });
-            const newTotalMainStock = Math.max(0, (mainProductDoc?.totalStock || 0) - totalItemsMoved);
-
-            await db.collection('main_products').updateOne(
+            await db.collection('main_products').findOneAndUpdate(
                 { _id: demand.productId },
-                {
-                    $inc: { totalStock: -totalItemsMoved },
-                    $set: { isStockDepleted: newTotalMainStock === 0, updatedAt: new Date() }
-                }
+                [
+                    {
+                        $set: {
+                            totalStock: { $max: [0, { $subtract: [{ $ifNull: ['$totalStock', 0] }, totalItemsMoved] }] },
+                            isStockDepleted: {
+                                $eq: [{ $max: [0, { $subtract: [{ $ifNull: ['$totalStock', 0] }, totalItemsMoved] }] }, 0]
+                            },
+                            updatedAt: new Date()
+                        }
+                    }
+                ]
             );
         } else if (status === 'Rejected') {
             if (!adminNote || !adminNote.trim()) {
+                await db.collection('branch_stock_demands').updateOne(
+                    { _id: demandObjectId, status: 'Processing' },
+                    { $set: { status: demand.status || 'Pending', updatedAt: new Date() } }
+                );
                 return res.status(400).json({ success: false, message: 'Rejection reason is required.' });
             }
 
@@ -453,10 +509,10 @@ const reviewStockDemand = async (req, res) => {
         }
 
         await db.collection('branch_stock_demands').updateOne(
-            { _id: new ObjectId(demandId) },
+            { _id: demandObjectId },
             {
                 $set: {
-                    status: status,
+                    status,
                     reviewedBy: parsedReviewerId,
                     reviewedByName: reviewedByName || 'Admin',
                     adminNote: adminNote || '',
@@ -469,6 +525,12 @@ const reviewStockDemand = async (req, res) => {
 
         return res.status(200).json({ success: true, message: `Stock demand successfully ${status.toLowerCase()}` });
     } catch (error) {
+        if (claimedDemand) {
+            await db.collection('branch_stock_demands').updateOne(
+                { _id: demandObjectId, status: 'Processing' },
+                { $set: { status: 'Pending', updatedAt: new Date() } }
+            ).catch(() => { });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -493,55 +555,76 @@ const returnBranchStockToMain = async (req, res) => {
         const resolvedBranchName = await resolveBranchName(db, parsedBranchId);
 
         if (productType === 'custom') {
-            const explicitProd = await db.collection('branch_explicit_products').findOne({
-                branchId: parsedBranchId,
-                variantSku
-            });
+            const updatedExplicitProd = await db.collection('branch_explicit_products').findOneAndUpdate(
+                {
+                    branchId: parsedBranchId,
+                    variantSku,
+                    stock: { $gte: qty }
+                },
+                [
+                    {
+                        $set: {
+                            stock: { $subtract: ['$stock', qty] },
+                            isStockDepleted: { $eq: [{ $subtract: ['$stock', qty] }, 0] },
+                            updatedAt: new Date()
+                        }
+                    }
+                ],
+                { returnDocument: 'after' }
+            );
 
-            if (!explicitProd || explicitProd.stock < qty) {
+            if (!updatedExplicitProd) {
                 return res.status(400).json({ success: false, message: 'Branch stock is insufficient for return.' });
             }
-
-            const newStock = Math.max(0, explicitProd.stock - qty);
-            await db.collection('branch_explicit_products').updateOne(
-                { _id: explicitProd._id },
-                { $set: { stock: newStock, isStockDepleted: newStock === 0, updatedAt: new Date() } }
-            );
         } else {
-            const branchInv = await db.collection('branch_inventories').findOne({
-                branchId: parsedBranchId,
-                productId: parsedProductId,
-                variantSku
-            });
+            const updatedBranchInv = await db.collection('branch_inventories').findOneAndUpdate(
+                {
+                    branchId: parsedBranchId,
+                    productId: parsedProductId,
+                    variantSku,
+                    stock: { $gte: qty }
+                },
+                [
+                    {
+                        $set: {
+                            stock: { $subtract: ['$stock', qty] },
+                            isStockDepleted: { $eq: [{ $subtract: ['$stock', qty] }, 0] },
+                            updatedAt: new Date()
+                        }
+                    }
+                ],
+                { returnDocument: 'after' }
+            );
 
-            if (!branchInv || branchInv.stock < qty) {
+            if (!updatedBranchInv) {
                 return res.status(400).json({ success: false, message: 'Branch inventory stock is insufficient for return.' });
             }
 
-            const newBranchStock = Math.max(0, branchInv.stock - qty);
-            await db.collection('branch_inventories').updateOne(
-                { _id: branchInv._id },
-                { $set: { stock: newBranchStock, updatedAt: new Date() } }
-            );
-
             if (parsedProductId) {
-                const variantDoc = await db.collection('product_variants').findOne({
-                    productId: parsedProductId,
-                    variantSku
-                });
-                const newVariantStock = (variantDoc?.variantStock || 0) + qty;
-
-                await db.collection('product_variants').updateOne(
+                await db.collection('product_variants').findOneAndUpdate(
                     { productId: parsedProductId, variantSku },
-                    { $inc: { variantStock: qty }, $set: { isVariantDepleted: newVariantStock === 0, updatedAt: new Date() } }
+                    [
+                        {
+                            $set: {
+                                variantStock: { $add: [{ $ifNull: ['$variantStock', 0] }, qty] },
+                                isVariantDepleted: false,
+                                updatedAt: new Date()
+                            }
+                        }
+                    ]
                 );
 
-                const mainProductDoc = await db.collection('main_products').findOne({ _id: parsedProductId });
-                const newTotalMainStock = (mainProductDoc?.totalStock || 0) + qty;
-
-                await db.collection('main_products').updateOne(
+                await db.collection('main_products').findOneAndUpdate(
                     { _id: parsedProductId },
-                    { $inc: { totalStock: qty }, $set: { isStockDepleted: newTotalMainStock === 0, updatedAt: new Date() } }
+                    [
+                        {
+                            $set: {
+                                totalStock: { $add: [{ $ifNull: ['$totalStock', 0] }, qty] },
+                                isStockDepleted: false,
+                                updatedAt: new Date()
+                            }
+                        }
+                    ]
                 );
             }
         }
@@ -670,25 +753,42 @@ const getBranchCustomProductRequestById = async (req, res) => {
 };
 
 const reviewBranchCustomProductRequest = async (req, res) => {
+    const db = getDB();
+    const { requestId } = req.params;
+    const { status, reviewedBy, reviewedByName, adminNote } = req.body;
+
+    if (!['Approved', 'Rejected'].includes(status)) {
+        return res.status(400).json({ success: false, message: 'Invalid review status. Must be Approved or Rejected.' });
+    }
+
+    if (!ObjectId.isValid(requestId)) {
+        return res.status(400).json({ success: false, message: 'Invalid request ID.' });
+    }
+
+    const requestObjectId = new ObjectId(requestId);
+    let claimedRequest = null;
+
     try {
-        const db = getDB();
-        const { requestId } = req.params;
-        const { status, reviewedBy, reviewedByName, adminNote } = req.body;
+        claimedRequest = await db.collection('branch_custom_product_requests').findOneAndUpdate(
+            {
+                _id: requestObjectId,
+                status: { $regex: /^pending$/i }
+            },
+            {
+                $set: {
+                    status: 'Processing',
+                    updatedAt: new Date()
+                }
+            },
+            { returnDocument: 'before' }
+        );
 
-        if (!['Approved', 'Rejected'].includes(status)) {
-            return res.status(400).json({ success: false, message: 'Invalid review status. Must be Approved or Rejected.' });
-        }
-
-        if (!ObjectId.isValid(requestId)) {
-            return res.status(400).json({ success: false, message: 'Invalid request ID.' });
-        }
-
-        const requestDoc = await db.collection('branch_custom_product_requests').findOne({ _id: new ObjectId(requestId) });
+        const requestDoc = claimedRequest?.value || claimedRequest;
         if (!requestDoc) {
-            return res.status(404).json({ success: false, message: 'Custom product request not found.' });
-        }
-
-        if (String(requestDoc.status || '').toLowerCase() !== 'pending') {
+            const exists = await db.collection('branch_custom_product_requests').findOne({ _id: requestObjectId });
+            if (!exists) {
+                return res.status(404).json({ success: false, message: 'Custom product request not found.' });
+            }
             return res.status(400).json({ success: false, message: 'This request has already been processed.' });
         }
 
@@ -727,6 +827,10 @@ const reviewBranchCustomProductRequest = async (req, res) => {
             }
         } else if (status === 'Rejected') {
             if (!adminNote || !adminNote.trim()) {
+                await db.collection('branch_custom_product_requests').updateOne(
+                    { _id: requestObjectId, status: 'Processing' },
+                    { $set: { status: requestDoc.status || 'Pending', updatedAt: new Date() } }
+                );
                 return res.status(400).json({ success: false, message: 'Rejection reason is required.' });
             }
 
@@ -748,10 +852,10 @@ const reviewBranchCustomProductRequest = async (req, res) => {
         }
 
         await db.collection('branch_custom_product_requests').updateOne(
-            { _id: new ObjectId(requestId) },
+            { _id: requestObjectId },
             {
                 $set: {
-                    status: status,
+                    status,
                     reviewedBy: parsedReviewerId,
                     reviewedByName: reviewedByName || 'Admin',
                     adminNote: adminNote || '',
@@ -763,6 +867,12 @@ const reviewBranchCustomProductRequest = async (req, res) => {
 
         return res.status(200).json({ success: true, message: `Custom product request successfully ${status.toLowerCase()}` });
     } catch (error) {
+        if (claimedRequest) {
+            await db.collection('branch_custom_product_requests').updateOne(
+                { _id: requestObjectId, status: 'Processing' },
+                { $set: { status: 'Pending', updatedAt: new Date() } }
+            ).catch(() => { });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1019,7 +1129,6 @@ const getAllBranchProducts = async (req, res) => {
             ...Array.from(groupedCustomMap.values())
         ];
 
-        // Stock status filter against total product stock
         if (stockFilter === 'outOfStock') {
             combinedProducts = combinedProducts.filter(p => (p.totalStock ?? p.stock ?? 0) === 0);
         } else if (stockFilter === 'lowStock') {
@@ -1031,13 +1140,11 @@ const getAllBranchProducts = async (req, res) => {
             combinedProducts = combinedProducts.filter(p => (p.totalStock ?? p.stock ?? 0) > 5);
         }
 
-        // Category filter
         if (categoryId) {
             const targetCat = String(categoryId);
             combinedProducts = combinedProducts.filter(p => p.categoryId && String(p.categoryId) === targetCat);
         }
 
-        // Search by product name or any variant SKU
         if (search) {
             const s = search.toLowerCase();
             combinedProducts = combinedProducts.filter(p =>

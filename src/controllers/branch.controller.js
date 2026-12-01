@@ -6,14 +6,19 @@ const createBranch = async (req, res) => {
         const db = getDB();
         const { name, code, address, city, phones, emails, manager, status } = req.body;
 
-        const existing = await db.collection('branches').findOne({ code });
+        const normalizedCode = String(code || '').trim().toUpperCase();
+        if (!normalizedCode) {
+            return res.status(400).json({ success: false, message: 'Branch code is required.' });
+        }
+
+        const existing = await db.collection('branches').findOne({ code: normalizedCode });
         if (existing) {
             return res.status(400).json({ success: false, message: 'Branch code already exists.' });
         }
 
         const newBranch = {
             name,
-            code: code.toUpperCase(),
+            code: normalizedCode,
             address,
             city,
             phones: Array.isArray(phones) ? phones : [phones].filter(Boolean),
@@ -27,6 +32,9 @@ const createBranch = async (req, res) => {
         const result = await db.collection('branches').insertOne(newBranch);
         return res.status(201).json({ success: true, data: { _id: result.insertedId, ...newBranch } });
     } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Branch code already exists.' });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -71,9 +79,10 @@ const updateBranch = async (req, res) => {
         }
 
         const updates = { ...req.body, updatedAt: new Date() };
-        if (updates.code) updates.code = updates.code.toUpperCase();
-        if (updates.phones) updates.phones = Array.isArray(updates.phones) ? updates.phones : [updates.phones].filter(Boolean);
-        if (updates.emails) updates.emails = Array.isArray(updates.emails) ? updates.emails : [updates.emails].filter(Boolean);
+        delete updates._id;
+        if (updates.code !== undefined) updates.code = String(updates.code).trim().toUpperCase();
+        if (updates.phones !== undefined) updates.phones = Array.isArray(updates.phones) ? updates.phones : [updates.phones].filter(Boolean);
+        if (updates.emails !== undefined) updates.emails = Array.isArray(updates.emails) ? updates.emails : [updates.emails].filter(Boolean);
 
         const result = await db.collection('branches').findOneAndUpdate(
             { _id: new ObjectId(id) },
@@ -81,12 +90,16 @@ const updateBranch = async (req, res) => {
             { returnDocument: 'after' }
         );
 
-        if (!result.value && !result) {
+        const updatedDoc = result?.value || result;
+        if (!updatedDoc) {
             return res.status(404).json({ success: false, message: 'Branch not found.' });
         }
 
-        return res.status(200).json({ success: true, data: result.value || result });
+        return res.status(200).json({ success: true, data: updatedDoc });
     } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Branch code already exists.' });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -100,8 +113,9 @@ const deleteBranch = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid branch ID format.' });
         }
 
-        const result = await db.collection('branches').deleteOne({ _id: new ObjectId(id) });
-        if (result.deletedCount === 0) {
+        const deleted = await db.collection('branches').findOneAndDelete({ _id: new ObjectId(id) });
+        const deletedDoc = deleted?.value || deleted;
+        if (!deletedDoc) {
             return res.status(404).json({ success: false, message: 'Branch not found.' });
         }
 

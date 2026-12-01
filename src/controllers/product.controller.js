@@ -4,11 +4,18 @@ const { getDB } = require('../config/db');
 const FALLBACK_IMAGE_URL = "https://i.ibb.co.com/JwgTBWgB/freshmart-logo.jpg";
 
 const createMainProduct = async (req, res) => {
+    const db = getDB();
+    let insertedProductId = null;
+
     try {
-        const db = getDB();
         const { name, categoryId, sku, totalStock, pieceValue, costPrice, description, images, variants, createdBy } = req.body;
 
-        const existingProduct = await db.collection('main_products').findOne({ sku });
+        const normalizedSku = String(sku || '').trim();
+        if (!normalizedSku) {
+            return res.status(400).json({ success: false, message: 'Product SKU is required.' });
+        }
+
+        const existingProduct = await db.collection('main_products').findOne({ sku: normalizedSku });
         if (existingProduct) {
             return res.status(400).json({ success: false, message: 'Product SKU already exists in main stock.' });
         }
@@ -25,7 +32,7 @@ const createMainProduct = async (req, res) => {
         const newMainProduct = {
             name,
             categoryId: categoryId && ObjectId.isValid(categoryId) ? new ObjectId(categoryId) : null,
-            sku,
+            sku: normalizedSku,
             totalStock: Number(totalStock),
             pieceValue: Number(pieceValue),
             costPrice: Number(costPrice || 0),
@@ -39,12 +46,12 @@ const createMainProduct = async (req, res) => {
         };
 
         const productResult = await db.collection('main_products').insertOne(newMainProduct);
-        const productId = productResult.insertedId;
+        insertedProductId = productResult.insertedId;
 
         if (variants && variants.length > 0) {
             const variantDocuments = variants.map(v => ({
-                productId,
-                productSku: sku,
+                productId: insertedProductId,
+                productSku: normalizedSku,
                 variantSku: v.variantSku,
                 attributes: Array.isArray(v.attributes) ? v.attributes.map(attr => ({
                     attributeType: attr.attributeType || '',
@@ -63,9 +70,16 @@ const createMainProduct = async (req, res) => {
         return res.status(201).json({
             success: true,
             message: 'Main product and variants successfully added to main stock.',
-            data: { productId, ...newMainProduct }
+            data: { productId: insertedProductId, ...newMainProduct }
         });
     } catch (error) {
+        if (insertedProductId) {
+            await db.collection('product_variants').deleteMany({ productId: insertedProductId }).catch(() => { });
+            await db.collection('main_products').deleteOne({ _id: insertedProductId }).catch(() => { });
+        }
+        if (error && error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Product SKU already exists in main stock.' });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -139,7 +153,8 @@ const updateMainProduct = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid product ID.' });
         }
 
-        const existingProduct = await db.collection('main_products').findOne({ _id: new ObjectId(id) });
+        const productObjectId = new ObjectId(id);
+        const existingProduct = await db.collection('main_products').findOne({ _id: productObjectId });
         if (!existingProduct) {
             return res.status(404).json({ success: false, message: 'Product not found.' });
         }
@@ -169,13 +184,28 @@ const updateMainProduct = async (req, res) => {
             updateFields.images = images.length > 0 ? images : [FALLBACK_IMAGE_URL];
         }
 
-        await db.collection('main_products').updateOne({ _id: new ObjectId(id) }, { $set: updateFields });
+        const updatedMainResult = await db.collection('main_products').findOneAndUpdate(
+            {
+                _id: productObjectId,
+                updatedAt: existingProduct.updatedAt
+            },
+            { $set: updateFields },
+            { returnDocument: 'after' }
+        );
+
+        const updatedMain = updatedMainResult?.value || updatedMainResult;
+        if (!updatedMain) {
+            return res.status(409).json({
+                success: false,
+                message: 'Product was modified concurrently. Please refresh and try again.'
+            });
+        }
 
         if (variants && Array.isArray(variants)) {
-            await db.collection('product_variants').deleteMany({ productId: new ObjectId(id) });
+            await db.collection('product_variants').deleteMany({ productId: productObjectId });
             if (variants.length > 0) {
                 const variantDocuments = variants.map(v => ({
-                    productId: new ObjectId(id),
+                    productId: productObjectId,
                     productSku: existingProduct.sku,
                     variantSku: v.variantSku,
                     attributes: Array.isArray(v.attributes) ? v.attributes.map(attr => ({
@@ -192,11 +222,13 @@ const updateMainProduct = async (req, res) => {
             }
         }
 
-        const updatedProduct = await db.collection('main_products').findOne({ _id: new ObjectId(id) });
-        const updatedVariants = await db.collection('product_variants').find({ productId: new ObjectId(id) }).toArray();
+        const updatedVariants = await db.collection('product_variants').find({ productId: productObjectId }).toArray();
 
-        return res.status(200).json({ success: true, message: 'Product successfully updated.', data: { ...updatedProduct, variants: updatedVariants } });
+        return res.status(200).json({ success: true, message: 'Product successfully updated.', data: { ...updatedMain, variants: updatedVariants } });
     } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Duplicate variant SKU conflict.' });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -210,13 +242,14 @@ const deleteMainProduct = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid product ID.' });
         }
 
-        const product = await db.collection('main_products').findOne({ _id: new ObjectId(id) });
-        if (!product) {
+        const productObjectId = new ObjectId(id);
+        const deletedResult = await db.collection('main_products').findOneAndDelete({ _id: productObjectId });
+        const deletedProduct = deletedResult?.value || deletedResult;
+        if (!deletedProduct) {
             return res.status(404).json({ success: false, message: 'Product not found.' });
         }
 
-        await db.collection('main_products').deleteOne({ _id: new ObjectId(id) });
-        await db.collection('product_variants').deleteMany({ productId: new ObjectId(id) });
+        await db.collection('product_variants').deleteMany({ productId: productObjectId });
 
         return res.status(200).json({ success: true, message: 'Product and associated variants deleted successfully from main stock.' });
     } catch (error) {

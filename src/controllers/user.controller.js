@@ -15,9 +15,25 @@ function hierarchyGuard(res, actorRole, targetRole, context = 'manage') {
     return false;
 }
 
+function getDuplicateConflictMessage(error) {
+    if (!error || error.code !== 11000) return null;
+    const keyPattern = error.keyPattern || {};
+    const keyValue = error.keyValue || {};
+    if (Object.prototype.hasOwnProperty.call(keyPattern, 'email') || Object.prototype.hasOwnProperty.call(keyValue, 'email')) {
+        return 'User with this email already exists.';
+    }
+    if (Object.prototype.hasOwnProperty.call(keyPattern, 'employeeId') || Object.prototype.hasOwnProperty.call(keyValue, 'employeeId')) {
+        return 'Employee ID already exists.';
+    }
+    return 'A user with that unique value already exists.';
+}
+
 const createUser = async (req, res) => {
+    const db = getDB();
+    let createdUserId = null;
+    let assignedBranchId = null;
+
     try {
-        const db = getDB();
         const actorRole = req.sessionUser?.role;
         const { name, email, password, role, phone, address, image, branchId, employeeId, createdBy } = req.body;
 
@@ -25,13 +41,16 @@ const createUser = async (req, res) => {
 
         if (hierarchyGuard(res, actorRole, assignedRole, 'create')) return;
 
-        const existingUser = await db.collection('users').findOne({ email });
+        const normalizedEmail = String(email || '').trim().toLowerCase();
+        const normalizedEmployeeId = typeof employeeId === 'string' ? employeeId.trim() : '';
+
+        const existingUser = await db.collection('users').findOne({ email: normalizedEmail });
         if (existingUser) {
             return res.status(400).json({ success: false, message: 'User with this email already exists.' });
         }
 
-        if (employeeId) {
-            const existingEmpId = await db.collection('users').findOne({ employeeId });
+        if (normalizedEmployeeId) {
+            const existingEmpId = await db.collection('users').findOne({ employeeId: normalizedEmployeeId });
             if (existingEmpId) {
                 return res.status(400).json({ success: false, message: 'Employee ID already exists.' });
             }
@@ -41,7 +60,10 @@ const createUser = async (req, res) => {
 
         if (assignedRole === 'manager' && parsedBranchId) {
             const branch = await db.collection('branches').findOne({ _id: parsedBranchId });
-            if (branch && branch.manager) {
+            if (!branch) {
+                return res.status(404).json({ success: false, message: 'Branch not found.' });
+            }
+            if (branch.manager) {
                 return res.status(400).json({ success: false, message: 'This branch already has a manager assigned.' });
             }
         }
@@ -49,18 +71,20 @@ const createUser = async (req, res) => {
         const auth = await getAuth();
 
         const authResult = await auth.api.signUpEmail({
-            body: { email, password, name: name || '' }
+            body: { email: normalizedEmail, password, name: name || '' }
         });
 
         const newUserId = new ObjectId(authResult.user.id);
+        createdUserId = newUserId;
 
         const additionalFields = {
+            email: normalizedEmail,
             role: assignedRole,
             phone: Array.isArray(phone) ? phone : [phone].filter(Boolean),
             address: address || '',
             image: image || '',
             branchId: parsedBranchId,
-            employeeId: employeeId || '',
+            employeeId: normalizedEmployeeId,
             status: 'Active',
             createdBy: createdBy || 'System',
             updatedAt: new Date()
@@ -71,18 +95,48 @@ const createUser = async (req, res) => {
             { $set: additionalFields }
         );
 
-        const finalUser = await db.collection('users').findOne({ _id: newUserId });
-
         if (assignedRole === 'manager' && parsedBranchId) {
-            await db.collection('branches').updateOne(
-                { _id: parsedBranchId },
-                { $set: { manager: newUserId, updatedAt: new Date() } }
+            const claimedBranch = await db.collection('branches').findOneAndUpdate(
+                {
+                    _id: parsedBranchId,
+                    $or: [{ manager: null }, { manager: { $exists: false } }]
+                },
+                {
+                    $set: { manager: newUserId, updatedAt: new Date() }
+                },
+                { returnDocument: 'after' }
             );
+
+            const branchAfterClaim = claimedBranch?.value || claimedBranch;
+            if (!branchAfterClaim) {
+                await db.collection('users').deleteOne({ _id: newUserId }).catch(() => { });
+                return res.status(400).json({
+                    success: false,
+                    message: 'This branch already has a manager assigned.'
+                });
+            }
+
+            assignedBranchId = parsedBranchId;
         }
 
+        const finalUser = await db.collection('users').findOne({ _id: newUserId });
         const { password: _, ...userWithoutPassword } = finalUser;
         return res.status(201).json({ success: true, data: userWithoutPassword });
     } catch (error) {
+        if (assignedBranchId && createdUserId) {
+            await db.collection('branches').updateOne(
+                { _id: assignedBranchId, manager: createdUserId },
+                { $set: { manager: null, updatedAt: new Date() } }
+            ).catch(() => { });
+        }
+        if (createdUserId) {
+            await db.collection('users').deleteOne({ _id: createdUserId }).catch(() => { });
+        }
+
+        const conflictMessage = getDuplicateConflictMessage(error);
+        if (conflictMessage) {
+            return res.status(400).json({ success: false, message: conflictMessage });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -129,7 +183,8 @@ const updateUser = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid user ID format.' });
         }
 
-        const currentUser = await db.collection('users').findOne({ _id: new ObjectId(id) });
+        const userObjectId = new ObjectId(id);
+        const currentUser = await db.collection('users').findOne({ _id: userObjectId });
         if (!currentUser) {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
@@ -147,9 +202,40 @@ const updateUser = async (req, res) => {
             parsedBranchId = branchId && ObjectId.isValid(branchId) ? new ObjectId(branchId) : null;
         }
 
+        const effectiveRole = role !== undefined ? role : currentUser.role;
+        const isAssigningNewManager =
+            effectiveRole === 'manager' &&
+            parsedBranchId &&
+            (currentUser.role !== 'manager' || String(parsedBranchId) !== String(currentUser.branchId));
+
+        if (isAssigningNewManager) {
+            const claimedBranch = await db.collection('branches').findOneAndUpdate(
+                {
+                    _id: parsedBranchId,
+                    $or: [
+                        { manager: null },
+                        { manager: { $exists: false } },
+                        { manager: userObjectId }
+                    ]
+                },
+                {
+                    $set: { manager: userObjectId, updatedAt: new Date() }
+                },
+                { returnDocument: 'after' }
+            );
+
+            const branchAfterClaim = claimedBranch?.value || claimedBranch;
+            if (!branchAfterClaim) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'This branch already has a manager assigned.'
+                });
+            }
+        }
+
         const updates = { updatedAt: new Date() };
         if (name !== undefined) updates.name = name;
-        if (email !== undefined) updates.email = email;
+        if (email !== undefined) updates.email = String(email).trim().toLowerCase();
 
         if (password !== undefined && password.trim() !== '') {
             updates.password = await bcrypt.hash(password, 10);
@@ -164,31 +250,29 @@ const updateUser = async (req, res) => {
         if (updatedBy !== undefined) updates.updatedBy = updatedBy;
 
         const result = await db.collection('users').findOneAndUpdate(
-            { _id: new ObjectId(id) },
+            { _id: userObjectId },
             { $set: updates },
             { returnDocument: 'after' }
         );
 
         const updatedUser = result.value || result;
 
-        const effectiveRole = role !== undefined ? role : currentUser.role;
-
-        if (currentUser.role === 'manager' && (parsedBranchId === null || String(parsedBranchId) !== String(currentUser.branchId) || effectiveRole !== 'manager')) {
+        if (
+            currentUser.role === 'manager' &&
+            (parsedBranchId === null || String(parsedBranchId) !== String(currentUser.branchId) || effectiveRole !== 'manager')
+        ) {
             await db.collection('branches').updateMany(
-                { manager: new ObjectId(id) },
+                { manager: userObjectId, ...(parsedBranchId ? { _id: { $ne: parsedBranchId } } : {}) },
                 { $set: { manager: null, updatedAt: new Date() } }
-            );
-        }
-
-        if (effectiveRole === 'manager' && parsedBranchId && String(parsedBranchId) !== String(currentUser.branchId)) {
-            await db.collection('branches').updateOne(
-                { _id: parsedBranchId },
-                { $set: { manager: new ObjectId(id), updatedAt: new Date() } }
             );
         }
 
         return res.status(200).json({ success: true, data: updatedUser });
     } catch (error) {
+        const conflictMessage = getDuplicateConflictMessage(error);
+        if (conflictMessage) {
+            return res.status(400).json({ success: false, message: conflictMessage });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -203,7 +287,8 @@ const updateUserRole = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid user ID format.' });
         }
 
-        const currentUser = await db.collection('users').findOne({ _id: new ObjectId(id) });
+        const userObjectId = new ObjectId(id);
+        const currentUser = await db.collection('users').findOne({ _id: userObjectId });
         if (!currentUser) {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
@@ -222,12 +307,38 @@ const updateUserRole = async (req, res) => {
             });
         }
 
+        if (role === 'manager' && currentUser.branchId && currentUser.role !== 'manager') {
+            const targetBranchId = new ObjectId(currentUser.branchId);
+            const claimedBranch = await db.collection('branches').findOneAndUpdate(
+                {
+                    _id: targetBranchId,
+                    $or: [
+                        { manager: null },
+                        { manager: { $exists: false } },
+                        { manager: userObjectId }
+                    ]
+                },
+                {
+                    $set: { manager: userObjectId, updatedAt: new Date() }
+                },
+                { returnDocument: 'after' }
+            );
+
+            const branchAfterClaim = claimedBranch?.value || claimedBranch;
+            if (!branchAfterClaim) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'This branch already has a manager assigned.'
+                });
+            }
+        }
+
         const updates = { updatedAt: new Date() };
         if (role !== undefined) updates.role = role;
         if (updatedBy !== undefined) updates.updatedBy = updatedBy;
 
         const result = await db.collection('users').findOneAndUpdate(
-            { _id: new ObjectId(id) },
+            { _id: userObjectId },
             { $set: updates },
             { returnDocument: 'after' }
         );
@@ -236,20 +347,17 @@ const updateUserRole = async (req, res) => {
 
         if (currentUser.role === 'manager' && role && role !== 'manager') {
             await db.collection('branches').updateMany(
-                { manager: new ObjectId(id) },
+                { manager: userObjectId },
                 { $set: { manager: null, updatedAt: new Date() } }
-            );
-        }
-
-        if (role === 'manager' && currentUser.branchId) {
-            await db.collection('branches').updateOne(
-                { _id: new ObjectId(currentUser.branchId) },
-                { $set: { manager: new ObjectId(id), updatedAt: new Date() } }
             );
         }
 
         return res.status(200).json({ success: true, data: updatedUser });
     } catch (error) {
+        const conflictMessage = getDuplicateConflictMessage(error);
+        if (conflictMessage) {
+            return res.status(400).json({ success: false, message: conflictMessage });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -265,24 +373,30 @@ const deleteUser = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid user ID format.' });
         }
 
-        const userToDelete = await db.collection('users').findOne({ _id: new ObjectId(id) });
+        const userObjectId = new ObjectId(id);
+        const userToDelete = await db.collection('users').findOne({ _id: userObjectId });
         if (!userToDelete) {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
         if (hierarchyGuard(res, actorRole, userToDelete.role, 'delete')) return;
 
+        const removedResult = await db.collection('users').findOneAndDelete({ _id: userObjectId });
+        const removedUser = removedResult?.value || removedResult;
+        if (!removedUser) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
         const deletedRecord = {
-            ...userToDelete,
+            ...removedUser,
             deletedAt: new Date(),
             deletedBy: deletedBy || 'System'
         };
 
         await db.collection('deleted_users').insertOne(deletedRecord);
-        await db.collection('users').deleteOne({ _id: new ObjectId(id) });
 
         await db.collection('branches').updateMany(
-            { manager: new ObjectId(id) },
+            { manager: userObjectId },
             { $set: { manager: null, updatedAt: new Date() } }
         );
 

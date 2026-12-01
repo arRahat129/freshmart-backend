@@ -278,6 +278,32 @@ const searchBranchProductsBySku = async (req, res) => {
 };
 
 const createCheckout = async (req, res) => {
+    const appliedDeductions = [];
+
+    const rollbackDeductions = async (db) => {
+        for (let i = appliedDeductions.length - 1; i >= 0; i -= 1) {
+            const applied = appliedDeductions[i];
+            const restored = await db.collection(applied.collection).findOneAndUpdate(
+                applied.filter,
+                [
+                    {
+                        $set: {
+                            stock: { $add: ['$stock', applied.quantity] },
+                            isStockDepleted: {
+                                $eq: [{ $add: ['$stock', applied.quantity] }, 0]
+                            },
+                            updatedAt: new Date()
+                        }
+                    }
+                ],
+                { returnDocument: 'after' }
+            );
+            if (!restored) {
+                console.error('[rollbackDeductions] failed for:', applied);
+            }
+        }
+    };
+
     try {
         const db = getDB();
         const sessionUser = req.sessionUser;
@@ -336,7 +362,6 @@ const createCheckout = async (req, res) => {
         const resolvedBranchName = branchDoc?.name || '';
 
         const processedItems = [];
-        const stockOperations = [];
 
         for (const rawItem of items) {
             const quantity = Number(rawItem.quantity || 0);
@@ -344,6 +369,7 @@ const createCheckout = async (req, res) => {
             const productType = rawItem.productType === 'custom' ? 'custom' : 'standard';
 
             if (!variantSku || quantity <= 0 || !Number.isInteger(quantity)) {
+                await rollbackDeductions(db);
                 return res.status(400).json({
                     success: false,
                     message: `Invalid variant SKU or quantity for item: ${variantSku || 'unknown'}.`
@@ -352,19 +378,42 @@ const createCheckout = async (req, res) => {
 
             if (productType === 'custom') {
                 const recordObjId = toObjectIdOrNull(rawItem._id);
-                const customQuery = recordObjId
+                const baseFilter = recordObjId
                     ? { branchId: resolvedBranchId, _id: recordObjId }
                     : { branchId: resolvedBranchId, variantSku };
 
-                const customDoc = await db.collection('branch_explicit_products').findOne(customQuery);
-                const availableStock = Number(customDoc?.stock ?? 0);
+                const customDoc = await db.collection('branch_explicit_products').findOneAndUpdate(
+                    {
+                        ...baseFilter,
+                        stock: { $gte: quantity }
+                    },
+                    [
+                        {
+                            $set: {
+                                stock: { $subtract: ['$stock', quantity] },
+                                isStockDepleted: {
+                                    $eq: [{ $subtract: ['$stock', quantity] }, 0]
+                                },
+                                updatedAt: new Date()
+                            }
+                        }
+                    ],
+                    { returnDocument: 'after' }
+                );
 
-                if (!customDoc || availableStock < quantity) {
+                if (!customDoc) {
+                    await rollbackDeductions(db);
                     return res.status(400).json({
                         success: false,
                         message: `Insufficient stock in branch for SKU: ${variantSku}`
                     });
                 }
+
+                appliedDeductions.push({
+                    collection: 'branch_explicit_products',
+                    filter: { _id: customDoc._id },
+                    quantity
+                });
 
                 const { variantAttributes, variantLabel } = normalizeVariantData(customDoc);
                 const unitPrice = Number(customDoc.pricePerPiece ?? rawItem.pricePerPiece ?? 0);
@@ -383,27 +432,44 @@ const createCheckout = async (req, res) => {
                     quantity,
                     lineTotal
                 });
-
-                stockOperations.push({
-                    collection: 'branch_explicit_products',
-                    filter: { _id: customDoc._id },
-                    newStock: Math.max(0, availableStock - quantity)
-                });
             } else {
                 const recordObjId = toObjectIdOrNull(rawItem._id);
-                const invQuery = recordObjId
+                const baseFilter = recordObjId
                     ? { branchId: resolvedBranchId, _id: recordObjId }
                     : { branchId: resolvedBranchId, variantSku };
 
-                const invDoc = await db.collection('branch_inventories').findOne(invQuery);
-                const availableStock = Number(invDoc?.stock ?? 0);
+                const invDoc = await db.collection('branch_inventories').findOneAndUpdate(
+                    {
+                        ...baseFilter,
+                        stock: { $gte: quantity }
+                    },
+                    [
+                        {
+                            $set: {
+                                stock: { $subtract: ['$stock', quantity] },
+                                isStockDepleted: {
+                                    $eq: [{ $subtract: ['$stock', quantity] }, 0]
+                                },
+                                updatedAt: new Date()
+                            }
+                        }
+                    ],
+                    { returnDocument: 'after' }
+                );
 
-                if (!invDoc || availableStock < quantity) {
+                if (!invDoc) {
+                    await rollbackDeductions(db);
                     return res.status(400).json({
                         success: false,
                         message: `Insufficient stock in branch for SKU: ${variantSku}`
                     });
                 }
+
+                appliedDeductions.push({
+                    collection: 'branch_inventories',
+                    filter: { _id: invDoc._id },
+                    quantity
+                });
 
                 const productObjId = toObjectIdOrNull(invDoc.productId);
                 const mainProd = productObjId
@@ -456,26 +522,7 @@ const createCheckout = async (req, res) => {
                     quantity,
                     lineTotal
                 });
-
-                stockOperations.push({
-                    collection: 'branch_inventories',
-                    filter: { _id: invDoc._id },
-                    newStock: Math.max(0, availableStock - quantity)
-                });
             }
-        }
-
-        for (const op of stockOperations) {
-            await db.collection(op.collection).updateOne(
-                op.filter,
-                {
-                    $set: {
-                        stock: op.newStock,
-                        isStockDepleted: op.newStock === 0,
-                        updatedAt: new Date()
-                    }
-                }
-            );
         }
 
         const parsedDiscountPct = Math.max(0, Number(discountPercentage) || 0);
@@ -536,6 +583,13 @@ const createCheckout = async (req, res) => {
             }
         });
     } catch (error) {
+        await rollbackDeductions(db).catch(() => {});
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Duplicate receipt number conflict. Please retry checkout.'
+            });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
