@@ -1,8 +1,61 @@
 const { ObjectId } = require('mongodb');
-const bcrypt = require('bcryptjs');
 const { getDB } = require('../config/db');
 const { getAuth } = require('../lib/auth');
 const { canManage, assignableRoles } = require('../lib/roleHierarchy');
+
+let hashPasswordFn = null;
+
+async function getBetterAuthPasswordHasher() {
+    if (hashPasswordFn) return hashPasswordFn;
+    try {
+        const mod = require('better-auth/crypto');
+        if (typeof mod?.hashPassword === 'function') {
+            hashPasswordFn = mod.hashPassword;
+            return hashPasswordFn;
+        }
+    } catch (error) {
+        console.log(error);
+    }
+    const esmMod = await import('better-auth/crypto');
+    if (typeof esmMod?.hashPassword !== 'function') {
+        throw new Error('Unable to load hashPassword from better-auth/crypto.');
+    }
+    hashPasswordFn = esmMod.hashPassword;
+    return hashPasswordFn;
+}
+
+async function setBetterAuthCredentialPassword(db, userObjectId, plainPassword) {
+    const hashPassword = await getBetterAuthPasswordHasher();
+    const hashed = await hashPassword(plainPassword);
+    const userIdStr = String(userObjectId);
+    const now = new Date();
+
+    const filter = {
+        $or: [{ userId: userObjectId }, { userId: userIdStr }],
+        providerId: 'credential'
+    };
+
+    const updateRes = await db.collection('account').updateMany(
+        filter,
+        { $set: { password: hashed, updatedAt: now } }
+    );
+
+    if (updateRes.matchedCount === 0) {
+        await db.collection('account').insertOne({
+            accountId: userIdStr,
+            providerId: 'credential',
+            userId: userObjectId,
+            password: hashed,
+            createdAt: now,
+            updatedAt: now
+        });
+    }
+
+    await db.collection('users').updateOne(
+        { _id: userObjectId },
+        { $unset: { password: '' } }
+    );
+}
 
 function hierarchyGuard(res, actorRole, targetRole, context = 'manage') {
     if (!canManage(actorRole, targetRole)) {
@@ -26,6 +79,54 @@ function getDuplicateConflictMessage(error) {
         return 'Employee ID already exists.';
     }
     return 'A user with that unique value already exists.';
+}
+
+function normalizePhoneList(phone) {
+    if (Array.isArray(phone)) {
+        return phone.map((p) => String(p || '').trim()).filter(Boolean);
+    }
+    return [phone].map((p) => String(p || '').trim()).filter(Boolean);
+}
+
+async function resolveSessionUserDoc(db, sessionUser) {
+    if (!sessionUser) return null;
+    const rawId = sessionUser.id || sessionUser._id;
+    if (rawId && ObjectId.isValid(String(rawId))) {
+        const byId = await db.collection('users').findOne({ _id: new ObjectId(String(rawId)) });
+        if (byId) return byId;
+    }
+    if (sessionUser.email) {
+        return db.collection('users').findOne({ email: String(sessionUser.email).trim().toLowerCase() });
+    }
+    return null;
+}
+
+async function verifyCurrentPassword(db, userDoc, currentPassword) {
+    if (!currentPassword || typeof currentPassword !== 'string' || !userDoc?.email) {
+        return false;
+    }
+
+    try {
+        const auth = await getAuth();
+
+        if (typeof auth?.api?.signInEmail === 'function') {
+            const signInRes = await auth.api.signInEmail({
+                body: {
+                    email: String(userDoc.email).trim().toLowerCase(),
+                    password: currentPassword
+                },
+                asResponse: false
+            });
+
+            if (signInRes && !signInRes.error && (signInRes.user || signInRes.token)) {
+                return true;
+            }
+        }
+    } catch (error) {
+        console.error('[verifyCurrentPassword] Better Auth error:', error.message);
+    }
+
+    return false;
 }
 
 const createUser = async (req, res) => {
@@ -80,7 +181,7 @@ const createUser = async (req, res) => {
         const additionalFields = {
             email: normalizedEmail,
             role: assignedRole,
-            phone: Array.isArray(phone) ? phone : [phone].filter(Boolean),
+            phone: normalizePhoneList(phone),
             address: address || '',
             image: image || '',
             branchId: parsedBranchId,
@@ -92,7 +193,7 @@ const createUser = async (req, res) => {
 
         await db.collection('users').updateOne(
             { _id: newUserId },
-            { $set: additionalFields }
+            { $set: additionalFields, $unset: { password: '' } }
         );
 
         if (assignedRole === 'manager' && parsedBranchId) {
@@ -119,9 +220,8 @@ const createUser = async (req, res) => {
             assignedBranchId = parsedBranchId;
         }
 
-        const finalUser = await db.collection('users').findOne({ _id: newUserId });
-        const { password: _, ...userWithoutPassword } = finalUser;
-        return res.status(201).json({ success: true, data: userWithoutPassword });
+        const finalUser = await db.collection('users').findOne({ _id: newUserId }, { projection: { password: 0 } });
+        return res.status(201).json({ success: true, data: finalUser });
     } catch (error) {
         if (assignedBranchId && createdUserId) {
             await db.collection('branches').updateOne(
@@ -146,7 +246,7 @@ const getAllUsers = async (req, res) => {
         const db = getDB();
         const actorRole = req.sessionUser?.role;
 
-        const users = await db.collection('users').find().toArray();
+        const users = await db.collection('users').find({}, { projection: { password: 0 } }).toArray();
         return res.status(200).json({ success: true, data: users, actorRole });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -162,13 +262,101 @@ const getUserById = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid user ID format.' });
         }
 
-        const user = await db.collection('users').findOne({ _id: new ObjectId(id) });
+        const user = await db.collection('users').findOne(
+            { _id: new ObjectId(id) },
+            { projection: { password: 0 } }
+        );
         if (!user) {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
         return res.status(200).json({ success: true, data: user });
     } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const updateMyProfile = async (req, res) => {
+    try {
+        if (!req.sessionUser) {
+            return res.status(401).json({ success: false, message: 'Authentication required.' });
+        }
+
+        const db = getDB();
+        const currentUser = await resolveSessionUserDoc(db, req.sessionUser);
+        if (!currentUser) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        const {
+            name,
+            email,
+            password,
+            newPassword,
+            currentPassword,
+            phone,
+            address,
+            image
+        } = req.body;
+
+        const normalizedNewEmail = email !== undefined ? String(email).trim().toLowerCase() : undefined;
+        const isChangingEmail = normalizedNewEmail !== undefined && normalizedNewEmail !== currentUser.email;
+
+        const nextPasswordRaw = password !== undefined ? password : newPassword;
+        const isChangingPassword = typeof nextPasswordRaw === 'string' && nextPasswordRaw.trim() !== '';
+
+        if ((isChangingEmail || isChangingPassword) && !currentPassword) {
+            return res.status(400).json({
+                success: false,
+                message: 'Current password is required to change email or password.'
+            });
+        }
+
+        if (isChangingEmail || isChangingPassword) {
+            const isValidCurrent = await verifyCurrentPassword(db, currentUser, currentPassword);
+            if (!isValidCurrent) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Current password is incorrect.'
+                });
+            }
+        }
+
+        if (isChangingPassword) {
+            await setBetterAuthCredentialPassword(db, currentUser._id, nextPasswordRaw);
+        }
+
+        const updates = { updatedAt: new Date() };
+        if (name !== undefined) {
+            const trimmedName = String(name).trim();
+            if (!trimmedName) {
+                return res.status(400).json({ success: false, message: 'Name cannot be empty.' });
+            }
+            updates.name = trimmedName;
+        }
+        if (isChangingEmail) {
+            if (!normalizedNewEmail) {
+                return res.status(400).json({ success: false, message: 'Email cannot be empty.' });
+            }
+            updates.email = normalizedNewEmail;
+        }
+        if (phone !== undefined) updates.phone = normalizePhoneList(phone);
+        if (address !== undefined) updates.address = address;
+        if (image !== undefined) updates.image = image;
+
+        const result = await db.collection('users').findOneAndUpdate(
+            { _id: currentUser._id },
+            { $set: updates, $unset: { password: '' } },
+            { returnDocument: 'after', projection: { password: 0 } }
+        );
+
+        const updatedUser = result?.value || result;
+        return res.status(200).json({ success: true, data: updatedUser });
+    } catch (error) {
+        const conflictMessage = getDuplicateConflictMessage(error);
+        if (conflictMessage) {
+            return res.status(400).json({ success: false, message: conflictMessage });
+        }
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -191,7 +379,7 @@ const updateUser = async (req, res) => {
 
         if (hierarchyGuard(res, actorRole, currentUser.role, 'update')) return;
 
-        const { name, email, password, phone, address, image, branchId, status, role, updatedBy } = req.body;
+        const { name, email, password, phone, address, image, branchId, status, role, employeeId, updatedBy } = req.body;
 
         if (role !== undefined && role !== currentUser.role) {
             if (hierarchyGuard(res, actorRole, role, 'assign the role')) return;
@@ -233,15 +421,16 @@ const updateUser = async (req, res) => {
             }
         }
 
+        const shouldResetPassword = typeof password === 'string' && password.trim() !== '';
+        if (shouldResetPassword) {
+            await setBetterAuthCredentialPassword(db, userObjectId, password);
+        }
+
         const updates = { updatedAt: new Date() };
         if (name !== undefined) updates.name = name;
         if (email !== undefined) updates.email = String(email).trim().toLowerCase();
-
-        if (password !== undefined && password.trim() !== '') {
-            updates.password = await bcrypt.hash(password, 10);
-        }
-
-        if (phone !== undefined) updates.phone = Array.isArray(phone) ? phone : [phone].filter(Boolean);
+        if (employeeId !== undefined) updates.employeeId = typeof employeeId === 'string' ? employeeId.trim() : employeeId;
+        if (phone !== undefined) updates.phone = normalizePhoneList(phone);
         if (address !== undefined) updates.address = address;
         if (image !== undefined) updates.image = image;
         if (branchId !== undefined) updates.branchId = parsedBranchId;
@@ -251,11 +440,11 @@ const updateUser = async (req, res) => {
 
         const result = await db.collection('users').findOneAndUpdate(
             { _id: userObjectId },
-            { $set: updates },
-            { returnDocument: 'after' }
+            { $set: updates, $unset: { password: '' } },
+            { returnDocument: 'after', projection: { password: 0 } }
         );
 
-        const updatedUser = result.value || result;
+        const updatedUser = result?.value || result;
 
         if (
             currentUser.role === 'manager' &&
@@ -339,11 +528,11 @@ const updateUserRole = async (req, res) => {
 
         const result = await db.collection('users').findOneAndUpdate(
             { _id: userObjectId },
-            { $set: updates },
-            { returnDocument: 'after' }
+            { $set: updates, $unset: { password: '' } },
+            { returnDocument: 'after', projection: { password: 0 } }
         );
 
-        const updatedUser = result.value || result;
+        const updatedUser = result?.value || result;
 
         if (currentUser.role === 'manager' && role && role !== 'manager') {
             await db.collection('branches').updateMany(
@@ -410,6 +599,7 @@ module.exports = {
     createUser,
     getAllUsers,
     getUserById,
+    updateMyProfile,
     updateUser,
     updateUserRole,
     deleteUser
