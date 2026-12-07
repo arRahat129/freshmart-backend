@@ -72,7 +72,7 @@ async function getAuth() {
             },
         },
         session: {
-            additionalFields: ["employeeId", "role"]
+            additionalFields: ["employeeId", "role", "branchId"]
         }
     });
 

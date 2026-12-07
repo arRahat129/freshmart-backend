@@ -14,6 +14,8 @@ const categoryVariantRoutes = require('./routes/categoryVariant.route');
 const branchCustomProductRoutes = require('./routes/branchCustomProduct.routes');
 const checkoutRoutes = require('./routes/checkout.routes');
 const dashboardRoutes = require('./routes/dashboard.routes');
+const orderRoutes = require('./routes/order.routes');
+const customerRoutes = require('./routes/customer.routes');
 
 const app = express();
 
@@ -51,7 +53,6 @@ app.use("/api/auth", async (req, res, next) => {
 });
 
 app.use(populateSession);
-app.use(requireSession);
 
 app.use("/api/branches", branchRoutes);
 app.use("/api/users", userRoutes);
@@ -60,5 +61,7 @@ app.use('/api/catalog', categoryVariantRoutes);
 app.use('/api/branch-requests', branchCustomProductRoutes);
 app.use('/api/checkout', checkoutRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/orders', orderRoutes);
+app.use('/api/customers', customerRoutes);
 
 module.exports = app;

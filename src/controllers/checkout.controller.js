@@ -571,7 +571,7 @@ const createCheckout = async (req, res) => {
             updatedAt: now
         };
 
-        const insertResult = await db.collection('pos_receipts').insertOne(receiptDoc);
+        const insertResult = await db.collection('orders').insertOne(receiptDoc);
 
         return res.status(201).json({
             success: true,
@@ -619,9 +619,9 @@ const getReceiptById = async (req, res) => {
             conditions.push({ _id: receiptObjId });
         }
 
-        const receipt = await db.collection('pos_receipts').findOne({ $or: conditions });
+        const receipt = await db.collection('orders').findOne({ $or: conditions });
         if (!receipt) {
-            return res.status(404).json({ success: false, message: 'Money receipt not found.' });
+            return res.status(404).json({ success: false, message: 'Order not found.' });
         }
 
         if (BRANCH_RECEIPT_ROLES.has(role)) {
@@ -680,7 +680,7 @@ const getAllReceipts = async (req, res) => {
             targetBranchIds = [ownBranchId];
         }
 
-        const receipts = await db.collection('pos_receipts').find(query).sort({ createdAt: -1 }).toArray();
+        const receipts = await db.collection('orders').find(query).sort({ createdAt: -1 }).toArray();
 
         if (isTopRole && targetBranchIds.length === 0) {
             targetBranchIds = receipts.map((r) => r.branchId).filter(Boolean);
